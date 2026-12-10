@@ -1,8 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:html' as html;
 import 'dart:ui_web' as ui_web;
 import 'package:flutter/material.dart';
 import '../models/greenhouse_state.dart';
+import '../models/plant_slot_model.dart';
+import 'plant_slot_card.dart';
 
 class GreenhouseWebView extends StatefulWidget {
   const GreenhouseWebView({super.key});
@@ -14,7 +17,10 @@ class GreenhouseWebView extends StatefulWidget {
 class _GreenhouseWebViewState extends State<GreenhouseWebView> {
   late final html.IFrameElement _iframeElement;
   final String _viewType = 'greenhouse-html-view';
-  html.EventStreamSubscription<html.MessageEvent>? _messageSubscription;
+  final PlantSlotStore _slotStore = PlantSlotStore();
+  StreamSubscription<html.MessageEvent>? _messageSubscription;
+  bool _isSenderAttached = false;
+  bool _isOverlayOpen = false;
 
   @override
   void initState() {
@@ -35,14 +41,29 @@ class _GreenhouseWebViewState extends State<GreenhouseWebView> {
     // Слушаем клики и сообщения из 3D-сцены (iframe)
     _messageSubscription = html.window.onMessage.listen((html.MessageEvent event) {
       try {
-        final data = jsonDecode(event.data);
+        final rawData = event.data;
+        final Map<String, dynamic> data = rawData is String
+            ? jsonDecode(rawData) as Map<String, dynamic>
+            : Map<String, dynamic>.from(rawData as Map);
+
         if (data['action'] == 'OPEN_PLANT_MODAL') {
-          final slotId = data['slotId'] ?? 1;
+          if (_isOverlayOpen) {
+            print("🔒 Карточка слота уже открыта — игнорируем клик по другому слоту");
+            return;
+          }
+
+          final rawSlotId = data['slotId'];
+          final int slotId = rawSlotId is int
+              ? rawSlotId
+              : int.tryParse(rawSlotId?.toString() ?? '') ?? 1;
+
           print("📥 Получен клик по слоту #$slotId из 3D");
-          _showPlantDialog(slotId);
+          if (mounted) {
+            _openSlotOverlay(slotId);
+          }
         }
-      } catch (e) {
-        // Игнорируем другие системные сообщения браузера
+      } catch (_) {
+        // Игнорируем другие сообщения браузера/расширений
       }
     });
   }
@@ -50,79 +71,66 @@ class _GreenhouseWebViewState extends State<GreenhouseWebView> {
   @override
   void dispose() {
     _messageSubscription?.cancel();
+    _slotStore.dispose();
     super.dispose();
   }
 
-  // Модальное окно для ввода параметров растения
-  void _showPlantDialog(int slotId) {
-    final nameController = TextEditingController();
-    final infoController = TextEditingController();
-    final humidityController = TextEditingController();
-    final soilMoistureController = TextEditingController();
+  Future<void> _openSlotOverlay(int slotId) async {
+    if (_isOverlayOpen || !mounted) return;
+    _isOverlayOpen = true;
 
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('Слот #$slotId: Параметры растения'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: nameController,
-                decoration: const InputDecoration(labelText: 'Имя растения (например, Томаты)'),
-              ),
-              TextField(
-                controller: infoController,
-                decoration: const InputDecoration(labelText: 'Общая информация'),
-              ),
-              TextField(
-                controller: humidityController,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'Влажность воздуха (%)'),
-              ),
-              TextField(
-                controller: soilMoistureController,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'Влажность почвы (Soil Moisture)'),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Отмена'),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              // Здесь в дальнейшем будет сохранение в Supabase
-              print("Сохранено растение: ${nameController.text}");
-              Navigator.pop(context);
+    try {
+      await showGeneralDialog(
+        context: context,
+        barrierDismissible: false,
+        barrierLabel: 'SlotOverlay',
+        pageBuilder: (dialogContext, _, __) {
+          return PlantSlotOverlay(
+            slotId: slotId,
+            existingPlant: _slotStore.getPlant(slotId),
+            initialImageBytes: _slotStore.getDraftImage(slotId),
+            onImagePicked: (bytes) {
+              setState(() {
+                _slotStore.saveDraftImage(slotId, bytes);
+              });
             },
-            child: const Text('Сохранить'),
-          ),
-        ],
-      ),
-    );
+            onClose: () => Navigator.of(dialogContext).pop(),
+            onSave: (newData) {
+              setState(() {
+                _slotStore.savePlant(newData);
+              });
+              print("💾 Сохранено для слота #$slotId: ${newData.name}");
+            },
+          );
+        },
+      );
+    } finally {
+      if (mounted) {
+        _isOverlayOpen = false;
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final controller = GreenhouseScope.of(context);
-      
-      controller.setIframeSender((action, value) {
-        final message = '{"action": "$action", "value": $value}';
-        
-        if (_iframeElement.contentWindow != null) {
-          _iframeElement.contentWindow?.postMessage(message, '*');
-          print("📤 Успешно отправлено в 3D-сцену: $message");
-        } else {
-          print("⚠️ Ошибка: contentWindow у iframe недоступно");
-        }
+    if (!_isSenderAttached) {
+      _isSenderAttached = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final controller = GreenhouseScope.of(context);
+
+        controller.setIframeSender((action, value) {
+          final message = '{"action": "$action", "value": $value}';
+
+          if (_iframeElement.contentWindow != null) {
+            _iframeElement.contentWindow?.postMessage(message, '*');
+            print("📤 Успешно отправлено в 3D-сцену: $message");
+          } else {
+            print("⚠️ Ошибка: contentWindow у iframe недоступно");
+          }
+        });
       });
-    });
+    }
 
     return HtmlElementView(viewType: _viewType);
   }
