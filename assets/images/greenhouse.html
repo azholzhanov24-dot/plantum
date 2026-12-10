@@ -16,6 +16,7 @@
   let fanPivot, slotModel;
   let isWatering = false, isFanOn = false, isLightOn = false;
   let waterParticles;
+  let particleSlotIndex;
 
   let isDragging = false;
   let previousMousePosition = { x: 0, y: 0 };
@@ -23,35 +24,237 @@
   let cameraRotationY = 0;
 
   const slotMeshes = [];
+  const slotBounds = [];
+  const slotPlants = {};
+  const growingPlants = [];
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
   let pointerDownPos = { x: 0, y: 0 };
 
-  function bindThreeSlots(slotScene) {
-    slotMeshes.length = 0;
+  function getSortedSlotNodes(slotScene) {
+    slotScene.updateMatrixWorld(true);
 
-    const rawSlots = slotScene.children.filter((obj) => obj.visible);
+    let candidates = slotScene.children.filter((obj) => obj.visible);
+    if (candidates.length === 1 && candidates[0].children && candidates[0].children.length >= 3) {
+      candidates = candidates[0].children.filter((obj) => obj.visible);
+    }
 
-    rawSlots.sort((a, b) => {
-      const posA = new THREE.Vector3();
-      const posB = new THREE.Vector3();
-      a.getWorldPosition(posA);
-      b.getWorldPosition(posB);
-      return posA.x - posB.x;
+    const withBoxes = candidates.map((obj) => {
+      const box = new THREE.Box3().setFromObject(obj);
+      const center = new THREE.Vector3();
+      if (!box.isEmpty()) {
+        box.getCenter(center);
+      } else {
+        obj.getWorldPosition(center);
+      }
+      return { obj, box, center };
     });
 
-    rawSlots.forEach((slotObj, idx) => {
-      const slotId = idx + 1; // 1, 2, 3
-      slotObj.traverse((child) => {
+    withBoxes.sort((a, b) => a.center.x - b.center.x);
+    return withBoxes;
+  }
+
+  function bindThreeSlots(slotScene) {
+    slotMeshes.length = 0;
+    slotBounds.length = 0;
+
+    const sortedNodes = getSortedSlotNodes(slotScene);
+
+    sortedNodes.forEach((item, idx) => {
+      const slotId = idx + 1;
+      item.obj.traverse((child) => {
         child.userData.slotId = slotId;
         if (child.isMesh) {
           child.name = `interactive_slot_${slotId}`;
           slotMeshes.push(child);
         }
       });
+      if (!item.box.isEmpty()) {
+        slotBounds.push(item.box);
+      }
     });
 
-    console.log('Слотов привязано:', rawSlots.length, 'мешей:', slotMeshes.length);
+    // Если в модели три лотка оказались внутри одного общего бокса, делим его на 3 зоны по X
+    if (slotBounds.length === 1) {
+      const fullBox = slotBounds[0];
+      const stepX = (fullBox.max.x - fullBox.min.x) / 3;
+      slotBounds.length = 0;
+      for (let i = 0; i < 3; i++) {
+        const subMin = new THREE.Vector3(fullBox.min.x + stepX * i, fullBox.min.y, fullBox.min.z);
+        const subMax = new THREE.Vector3(fullBox.min.x + stepX * (i + 1), fullBox.max.y, fullBox.max.z);
+        slotBounds.push(new THREE.Box3(subMin, subMax));
+      }
+    }
+
+    console.log('Слотов привязано:', sortedNodes.length, 'границ:', slotBounds.length, 'мешей:', slotMeshes.length);
+  }
+
+  function createDropTexture() {
+    const canvas = document.createElement('canvas');
+    canvas.width = 64;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    const glow = ctx.createRadialGradient(32, 32, 4, 32, 32, 28);
+    glow.addColorStop(0, 'rgba(130, 240, 255, 1)');
+    glow.addColorStop(0.65, 'rgba(0, 191, 255, 0.95)');
+    glow.addColorStop(1, 'rgba(0, 191, 255, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(32, 32, 28, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#5ce6ff';
+    ctx.beginPath();
+    ctx.arc(32, 32, 16, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(0, 110, 170, 0.9)';
+    ctx.stroke();
+
+    return new THREE.CanvasTexture(canvas);
+  }
+
+  function createPlantMesh(slotId) {
+    const plantGroup = new THREE.Group();
+    plantGroup.name = `plant_slot_${slotId}`;
+
+    const stemMat = new THREE.MeshStandardMaterial({
+      color: 0x2e7d32,
+      roughness: 0.7,
+      metalness: 0.05
+    });
+    const leafMat = new THREE.MeshStandardMaterial({
+      color: 0x4caf50,
+      roughness: 0.6,
+      metalness: 0.05,
+      side: THREE.DoubleSide
+    });
+    const crownMat = new THREE.MeshStandardMaterial({
+      color: 0x81c784,
+      roughness: 0.5,
+      metalness: 0.05
+    });
+
+    const stemGeo = new THREE.CylinderGeometry(0.08, 0.13, 1.45, 8);
+    const stem = new THREE.Mesh(stemGeo, stemMat);
+    stem.position.y = 0.725;
+    plantGroup.add(stem);
+
+    const leafGeo = new THREE.ConeGeometry(0.36, 0.92, 6);
+    const leaves = [
+      { x: 0.36, y: 0.62, z: 0.0, rotZ: 0.9, rotY: 0.0 },
+      { x: -0.36, y: 0.76, z: 0.0, rotZ: -0.9, rotY: Math.PI },
+      { x: 0.0, y: 0.92, z: 0.36, rotX: 0.9, rotY: Math.PI / 2 },
+      { x: 0.0, y: 1.08, z: -0.36, rotX: -0.9, rotY: -Math.PI / 2 }
+    ];
+
+    leaves.forEach((cfg) => {
+      const leaf = new THREE.Mesh(leafGeo, leafMat);
+      leaf.position.set(cfg.x, cfg.y, cfg.z);
+      if (cfg.rotX) leaf.rotation.x = cfg.rotX;
+      if (cfg.rotZ) leaf.rotation.z = cfg.rotZ;
+      leaf.rotation.y += cfg.rotY;
+      plantGroup.add(leaf);
+    });
+
+    const crownGeo = new THREE.DodecahedronGeometry(0.46, 0);
+    const crown = new THREE.Mesh(crownGeo, crownMat);
+    crown.position.y = 1.58;
+    plantGroup.add(crown);
+
+    return plantGroup;
+  }
+
+  function removePlantFromSlot(slotId) {
+    const existing = slotPlants[slotId];
+    if (existing) {
+      scene.remove(existing);
+      delete slotPlants[slotId];
+    }
+  }
+
+  function getSlotSpawnPosition(idx) {
+    const pos = new THREE.Vector3();
+    const box = slotBounds[idx];
+
+    if (box && !box.isEmpty()) {
+      box.getCenter(pos);
+      pos.y = box.max.y - 0.1;
+      return pos;
+    }
+
+    if (slotModel) {
+      slotModel.updateMatrixWorld(true);
+      const modelBox = new THREE.Box3().setFromObject(slotModel);
+      if (!modelBox.isEmpty()) {
+        const center = modelBox.getCenter(new THREE.Vector3());
+        const stepX = (modelBox.max.x - modelBox.min.x) / 3;
+        pos.set(modelBox.min.x + stepX * (idx + 0.5), modelBox.max.y - 0.1, center.z);
+        return pos;
+      }
+    }
+
+    pos.set((idx - 1) * 4.5, 0.5, 0);
+    return pos;
+  }
+
+  function spawnPlantOnSlot(slotId) {
+    const numericId = Number(slotId);
+    const idx = numericId - 1;
+    if (idx < 0 || idx > 2) return;
+
+    removePlantFromSlot(numericId);
+
+    const plant = createPlantMesh(numericId);
+    plant.position.copy(getSlotSpawnPosition(idx));
+    plant.scale.set(0.01, 0.01, 0.01);
+
+    scene.add(plant);
+    slotPlants[numericId] = plant;
+    growingPlants.push({ mesh: plant, targetScale: 1.35 });
+  }
+
+  function respawnDropInSlot(i, positions, randomY = false) {
+    const slotIdx = particleSlotIndex ? particleSlotIndex[i] : 0;
+    const box = slotBounds[slotIdx];
+    const base = i * 3;
+
+    if (box && !box.isEmpty()) {
+      const padX = Math.min((box.max.x - box.min.x) * 0.15, 0.2);
+      const padZ = Math.min((box.max.z - box.min.z) * 0.15, 0.2);
+
+      const minX = box.min.x + padX;
+      const maxX = Math.max(minX, box.max.x - padX);
+      const minZ = box.min.z + padZ;
+      const maxZ = Math.max(minZ, box.max.z - padZ);
+
+      const topY = box.max.y + 1.8;
+      const bottomY = box.max.y - 0.2;
+
+      positions[base] = minX + Math.random() * (maxX - minX);
+      positions[base + 1] = randomY
+        ? bottomY + Math.random() * (topY - bottomY)
+        : topY;
+      positions[base + 2] = minZ + Math.random() * (maxZ - minZ);
+    } else {
+      const offsetX = (slotIdx - 1) * 4.5;
+      positions[base] = offsetX + (Math.random() - 0.5) * 1.5;
+      positions[base + 1] = randomY ? 1.0 + Math.random() * 3.0 : 4.0;
+      positions[base + 2] = (Math.random() - 0.5) * 3.0;
+    }
+  }
+
+  function resetWaterParticlesToSlots() {
+    if (!waterParticles) return;
+    const positions = waterParticles.geometry.attributes.position.array;
+    for (let i = 0; i < positions.length / 3; i++) {
+      respawnDropInSlot(i, positions, true);
+    }
+    waterParticles.geometry.attributes.position.needsUpdate = true;
   }
 
   function init() {
@@ -128,7 +331,6 @@
       renderer.setSize(window.innerWidth, window.innerHeight);
     });
 
-    // Освещение сцены
     scene.add(new THREE.AmbientLight(0xffffff, 0.7));
     const dirLight = new THREE.DirectionalLight(0xfff5e6, 0.6);
     dirLight.position.set(5, 10, 7);
@@ -211,42 +413,42 @@
 
       scene.add(slotModel);
       bindThreeSlots(slotModel);
+
+      if (waterParticles) {
+        resetWaterParticlesToSlots();
+      }
     }, undefined, (err) => console.error('Ошибка загрузки слота:', err));
 
-    // 5. СИСТЕМА ЧАСТИЦ ПОЛИВА (брызги)
-    const canvas = document.createElement('canvas');
-    canvas.width = 32;
-    canvas.height = 32;
-    const ctx = canvas.getContext('2d');
-    ctx.beginPath();
-    ctx.arc(16, 16, 14, 0, 2 * Math.PI);
-    ctx.fillStyle = '#00bfff';
-    ctx.fill();
-    const dropTexture = new THREE.CanvasTexture(canvas);
+    // 5. СИСТЕМА КРУПНЫХ ЧАСТИЦ ПОЛИВА НАД КАЖДЫМ ИЗ 3 ЛОТКОВ
+    const dropTexture = createDropTexture();
 
-    const particleCount = 100;
+    const particlesPerSlot = 55;
+    const slotCountForWater = 3;
+    const particleCount = particlesPerSlot * slotCountForWater;
     const particleGeo = new THREE.BufferGeometry();
     const positions = new Float32Array(particleCount * 3);
-    for (let i = 0; i < particleCount * 3; i += 3) {
-      positions[i] = (Math.random() - 0.5) * 2.5;
-      positions[i + 1] = Math.random() * 1.5 + 2.0;
-      positions[i + 2] = (Math.random() - 0.5) * 2.5;
+    particleSlotIndex = new Uint8Array(particleCount);
+
+    for (let i = 0; i < particleCount; i++) {
+      particleSlotIndex[i] = i % slotCountForWater;
     }
+
     particleGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
 
     const particleMat = new THREE.PointsMaterial({
       map: dropTexture,
-      size: 0.2,
+      color: 0x66ebff,
+      size: 0.65,
       transparent: true,
-      opacity: 0.85,
+      opacity: 0.95,
       depthWrite: false
     });
 
     waterParticles = new THREE.Points(particleGeo, particleMat);
     waterParticles.visible = false;
     scene.add(waterParticles);
+    resetWaterParticlesToSlots();
 
-    // Приём команд из Flutter
     window.addEventListener('message', function (event) {
       try {
         let cmd = event.data;
@@ -256,11 +458,20 @@
 
         if (cmd.action === 'TOGGLE_WATER') {
           isWatering = Boolean(cmd.value);
-          if (waterParticles) waterParticles.visible = isWatering;
+          if (waterParticles) {
+            waterParticles.visible = isWatering;
+            if (isWatering) {
+              resetWaterParticlesToSlots();
+            }
+          }
         } else if (cmd.action === 'TOGGLE_UV') {
           isLightOn = Boolean(cmd.value);
         } else if (cmd.action === 'TOGGLE_FAN') {
           isFanOn = Boolean(cmd.value);
+        } else if (cmd.action === 'SPAWN_PLANT') {
+          spawnPlantOnSlot(cmd.slotId);
+        } else if (cmd.action === 'REMOVE_PLANT') {
+          removePlantFromSlot(cmd.slotId);
         }
       } catch (e) {
         console.error('Ошибка обработки postMessage:', e);
@@ -282,19 +493,36 @@
 
     if (isWatering && waterParticles) {
       const positions = waterParticles.geometry.attributes.position.array;
-      for (let i = 1; i < positions.length; i += 3) {
-        positions[i] -= 0.12;
-        if (positions[i] < -1.0) {
-          positions[i] = 4.5;
+      const count = positions.length / 3;
+
+      for (let i = 0; i < count; i++) {
+        const base = i * 3;
+        positions[base + 1] -= 0.12;
+
+        const slotIdx = particleSlotIndex ? particleSlotIndex[i] : 0;
+        const box = slotBounds[slotIdx];
+        const minStopY = box && !box.isEmpty() ? box.max.y - 0.25 : 0.2;
+
+        if (positions[base + 1] < minStopY) {
+          respawnDropInSlot(i, positions, false);
         }
       }
       waterParticles.geometry.attributes.position.needsUpdate = true;
     }
 
+    for (let i = growingPlants.length - 1; i >= 0; i--) {
+      const item = growingPlants[i];
+      const nextScale = item.mesh.scale.x + (item.targetScale - item.mesh.scale.x) * 0.12;
+      item.mesh.scale.set(nextScale, nextScale, nextScale);
+      if (Math.abs(item.targetScale - nextScale) < 0.01) {
+        item.mesh.scale.set(item.targetScale, item.targetScale, item.targetScale);
+        growingPlants.splice(i, 1);
+      }
+    }
+
     renderer.render(scene, camera);
   }
 
-  // Запуск приложения
   init();
 </script>
 </body>

@@ -38,7 +38,6 @@ class _GreenhouseWebViewState extends State<GreenhouseWebView> {
       (int viewId) => _iframeElement,
     );
 
-    // Слушаем клики и сообщения из 3D-сцены (iframe)
     _messageSubscription = html.window.onMessage.listen((html.MessageEvent event) {
       try {
         final rawData = event.data;
@@ -99,6 +98,14 @@ class _GreenhouseWebViewState extends State<GreenhouseWebView> {
               setState(() {
                 _slotStore.savePlant(newData);
               });
+
+              final payload = jsonEncode({
+                'action': 'SPAWN_PLANT',
+                'slotId': newData.slotId,
+                'name': newData.name,
+              });
+              _iframeElement.contentWindow?.postMessage(payload, '*');
+
               print("💾 Сохранено для слота #$slotId: ${newData.name}");
             },
           );
