@@ -13,7 +13,7 @@
 <body>
 <script>
   let scene, camera, renderer;
-  let fanPivot, slotModel, uvLight;
+  let fanPivot, slotModel, lightModel, uvLight;
   let isWatering = false, isFanOn = false, isLightOn = false;
   let waterParticles;
   let particleSlotIndex;
@@ -158,9 +158,24 @@
   function applyUvLighting(enabled) {
     isLightOn = Boolean(enabled);
 
+    if (lightModel) {
+      lightModel.visible = isLightOn;
+      lightModel.traverse((child) => {
+        if (child.isMesh && child.material && child.material.emissive) {
+          if (isLightOn) {
+            child.material.emissive.setHex(0xb517ff);
+            child.material.emissiveIntensity = 0.85;
+          } else {
+            child.material.emissive.setHex(0x000000);
+            child.material.emissiveIntensity = 0;
+          }
+        }
+      });
+    }
+
     if (uvLight) {
       uvLight.visible = isLightOn;
-      uvLight.intensity = isLightOn ? 3.2 : 0;
+      uvLight.intensity = isLightOn ? 3.5 : 0;
     }
 
     Object.values(slotPlants).forEach((plantGroup) => {
@@ -371,7 +386,7 @@
 
     // UV-освещение сверху вниз на лотки
     uvLight = new THREE.SpotLight(0xb517ff, 0, 45, Math.PI / 4, 0.5, 1.2);
-    uvLight.position.set(0, 22, 0);
+    uvLight.position.set(0, 16, 0);
     uvLight.target.position.set(0, 1, 0);
     uvLight.visible = false;
     scene.add(uvLight);
@@ -429,7 +444,17 @@
       if (waterParticles) resetWaterParticlesToSlots();
     });
 
-    // 5. ПОЛИВ
+    // 5. МОДЕЛЬ UV-СВЕТИЛЬНИКА (light.glb)
+    loader.load('light.glb', (gltf) => {
+      lightModel = gltf.scene;
+      lightModel.scale.set(3.0, 3.0, 3.0);
+      lightModel.position.set(0, 15.0, 0);
+      lightModel.visible = isLightOn;
+      scene.add(lightModel);
+      applyUvLighting(isLightOn);
+    }, undefined, (err) => console.error('Ошибка загрузки light.glb:', err));
+
+    // 6. ПОЛИВ
     const dropTexture = createDropTexture();
     const particlesPerSlot = 55, slotCountForWater = 3;
     const particleCount = particlesPerSlot * slotCountForWater;
@@ -445,7 +470,7 @@
     scene.add(waterParticles);
     resetWaterParticlesToSlots();
 
-    // 6. СТЕНА ЛЕСА БЕЗ НЕБА
+    // 7. СТЕНА ЛЕСА БЕЗ НЕБА
     const forestRadius = 110;
     const forestHeight = 70;
     const forestGeo = new THREE.CylinderGeometry(forestRadius, forestRadius, forestHeight, 64, 1, true);
